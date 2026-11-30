@@ -3,10 +3,10 @@ import re
 from flask import Blueprint, abort, g
 from psycopg.types.json import Jsonb
 
-from .common import database
+from .common import RESULT_TTL, database
 from .datasets import publish
 from .http import owned_job, revision_input
-from .maintenance import notify_worker
+from .assignments import update_assignment
 
 review = Blueprint("review", __name__)
 
@@ -115,13 +115,10 @@ def correction(job_id):
                       VALUES (%s,%s,%s,%s,%s,%s)""",
             (job_id, card["card_no"], rev, g.user["id"], Jsonb(before), Jsonb(after)),
         )
-        db.execute(
-            """UPDATE jobs SET revision=%s,status='QUEUED',stage='Пересборка',progress=0,
-                   expires_at=NULL,completed_at=NULL,error=NULL,next_dispatch_at=now() WHERE id=%s""",
-            (rev, job_id),
-        )
-    notify_worker(job_id)
-    return {"job_id": job_id, "revision": rev, "status": "QUEUED"}, 202
+        update_assignment(db, job, card["card_no"], new_row, body.get("fio"))
+        db.execute("UPDATE jobs SET revision=%s,expires_at=now()+%s*interval '1 second' WHERE id=%s",
+                   (rev, RESULT_TTL, job_id))
+    return {"job_id": job_id, "revision": rev, "status": "COMPLETED"}
 
 
 @review.post("/api/jobs/<uuid:job_id>/annotations/verify")

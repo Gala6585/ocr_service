@@ -4,7 +4,7 @@ from math import ceil
 from PIL import Image, ImageDraw, ImageFont
 
 
-def with_rulers(preview, width, height):
+def with_rulers(preview, width, height, cards=(), selected=None):
     """Add rulers labelled in original page pixels, even for a resized preview."""
     page = Image.open(BytesIO(preview)).convert("RGB")
     page.thumbnail((850, 1100))
@@ -13,6 +13,13 @@ def with_rulers(preview, width, height):
     canvas.paste(page, (left, top))
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.load_default(size=15)
+    for card in cards:
+        x1, y1, x2, y2 = card["bbox"]
+        box = (left + round(x1 * page.width / width), top + round(y1 * page.height / height),
+               left + round(x2 * page.width / width), top + round(y2 * page.height / height))
+        color = "#006abe" if card["card_no"] == selected else "#ba5110"
+        draw.rectangle(box, outline=color, width=3)
+        draw.text((box[0] + 4, box[1] + 3), str(card["card_no"]), fill=color, font=font)
     ink = "#182b29"
     draw.line((left, top - 1, left + page.width, top - 1), fill=ink)
     draw.line((left - 1, top, left - 1, top + page.height), fill=ink)

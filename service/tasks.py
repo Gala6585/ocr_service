@@ -1,21 +1,19 @@
 """Исполнение одной версии задания с публикацией файлов перед фиксацией в БД."""
 
-from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile, ZIP_DEFLATED
 import fcntl
 import json
 import logging
 import os
 import shutil
 
-import cv2
-import pandas as pd
 import pymupdf
 from psycopg.types.json import Jsonb
 
+from .assignments import update_assignment
+from .names import protocol_title
 from . import core
 from .common import FAILED_TTL, RESULT_TTL, database, digest, job_dir, job_file, relative
 from .maintenance import LOCK_KEY
@@ -52,6 +50,8 @@ def first_pass(job, source, scratch, ocr, progress):
         fio_column=job["fio_column"],
         reader=ocr,
         progress=progress,
+        document_type=job["document_type"],
+        export_cards=False,
     )
     run = Path(result["run_dir"])
     recognised = {r["Строка протокола"]: r for r in result["protocol_df"].to_dict("records")}
@@ -68,118 +68,70 @@ def first_pass(job, source, scratch, ocr, progress):
                 raw["kind"] == "review" or entry.get("Проверить строку") == "Да",
             )
         )
-    return run, result["cards"], rows, result["kernel_diagnostics"], result["warnings"]
+    protocol = run / "protocol/protocol_pages.pdf"
+    with pymupdf.open(protocol) as pdf:
+        title = None
+        for page in pdf:
+            title = protocol_title(page.get_text(sort=True)[:1600])
+            if not title:
+                header = core.pdf_page_to_bgr(page, 150)
+                title = protocol_title(
+                    " ".join(ocr.readtext(header[: max(1, header.shape[0] // 2)], detail=0))
+                )
+            if title:
+                break
+    if not title:
+        result["warnings"].append(
+            "Не удалось определить номер и дату протокола. Файл сохранён как Протокол.pdf."
+        )
+    return run, result["cards"], rows, result["kernel_diagnostics"], result["warnings"], title or "Протокол"
 
 
-def revised_pass(db, job, source, scratch, ocr, progress):
-    key = job["id"]
-    cards = db.execute(
-        """SELECT card_no,filename,page_number AS page,bbox AS bbox_crop_xyxy,
-                          detected_xywh AS bbox_detected_xywh,warnings,manual_row_no
-                          FROM cards WHERE job_id=%s ORDER BY card_no""",
-        (key,),
-    ).fetchall()
-    records = db.execute(
-        """SELECT fio AS "ФИО", row_no AS "Строка протокола",
-              CASE WHEN needs_review THEN 'Да' ELSE 'Нет' END AS "Проверить строку"
-              FROM protocol_rows WHERE job_id=%s AND fio IS NOT NULL ORDER BY row_no""",
-        (key,),
-    ).fetchall()
-    frame = pd.DataFrame(records, columns=["ФИО", "Строка протокола", "Проверить строку"])
-    run = scratch / "revised"
-    (run / "protocol").mkdir(parents=True)
-    progress(35, "Восстановление вырезок по координатам")
-    last_page = None
-    with pymupdf.open(source) as pdf:
-        artifact = db.execute(
-            "SELECT relative_path FROM artifacts WHERE job_id=%s AND revision=%s AND kind='protocol'",
-            (key, job["published_revision"]),
-        ).fetchone()
-        shutil.copyfile(job_file(key, artifact["relative_path"]), run / "protocol/protocol_pages.pdf")
-        for card in cards:
-            if card["page"] != last_page:
-                last_page = card["page"]
-                image = core.pdf_page_to_bgr(pdf[last_page - 1], 150)
-            x1, y1, x2, y2 = card["bbox_crop_xyxy"]
-            path = run / "cards_original" / card["filename"]
-            core.save_image(path, image[y1:y2, x1:x2])
-            card["file_path"] = str(path)
-    overrides = {c["filename"]: c["manual_row_no"] for c in cards if c["manual_row_no"] is not None}
-    progress(65, "Пересчёт сопоставлений и отчёта")
-    core.ResultAssembler(ocr).assemble(
-        cards, frame, run, job["expiry_date"], job["qualification"], confirmed_rows=overrides
-    )
-    return run, cards, [], [], job["warnings"]
+def finish_pending_correction(db, job):
+    # Задание могло попасть в очередь пересборки до обновления сервиса.
+    with db.transaction():
+        for edit in db.execute(
+            """SELECT card_no,after_value FROM corrections
+                                  WHERE job_id=%s AND revision>%s ORDER BY revision""",
+            (job["id"], job["published_revision"]),
+        ).fetchall():
+            value = edit["after_value"]
+            update_assignment(db, job, edit["card_no"], value["row_no"], value["fio"])
+        db.execute(
+            """UPDATE jobs SET status='COMPLETED',stage='Готово',progress=100,
+                      completed_at=now(),expires_at=now()+%s*interval '1 second' WHERE id=%s""",
+            (RESULT_TTL, job["id"]),
+        )
 
 
-def write_webp(path, image, quality):
-    ok, encoded = cv2.imencode(".webp", image, [cv2.IMWRITE_WEBP_QUALITY, quality])
-    if not ok:
-        raise OSError("Ошибка записи WebP")
-    path.write_bytes(encoded.tobytes())
-
-
-def publish_files(job, source, run, cards, diagnostics):
+def publish_files(job, source, run, cards, diagnostics, title):
     # Только владелец advisory lock пишет эту ревизию. При повторе после сбоя
     # её незавершённые файлы ещё не видны через API.
     dest = job_dir(job["id"]) / "revisions" / str(job["revision"])
-    work, preview, output = (dest / name for name in ("work", "preview", "output"))
-    for directory in (work, preview, output):
-        directory.mkdir(parents=True, exist_ok=True)
-    by_page = defaultdict(list)
+    output = dest / "output"
+    output.mkdir(parents=True, exist_ok=True)
     for number, card in enumerate(cards, 1):
         card["card_no"] = number
-        crop = work / f"{number}.webp"
-        write_webp(crop, core.load_image(card["file_path"]), 101)  # OpenCV lossless WebP
-        card["crop_path"] = relative(crop)
-        by_page[card["page"]].append(card)
     kernels = {k["page"]: k for k in diagnostics}
     pages = []
-    with pymupdf.open(source) as pdf:
+    with pymupdf.open(source) as pdf, pymupdf.open(run / "protocol/protocol_pages.pdf") as subset:
         for number, page in enumerate(pdf, 1):
             dpi = 200 if job["protocol_start"] <= number <= job["protocol_end"] else 150
+            if dpi == 200:
+                page = subset[number - job["protocol_start"]]
             rect = (page.rect * pymupdf.Matrix(dpi / 72, dpi / 72)).irect
             width, height = rect.width, rect.height
             preview_path = None
-            if dpi == 150:
-                image = core.pdf_page_to_bgr(page, dpi)
-                height, width = image.shape[:2]
-                for card in by_page[number]:
-                    x1, y1, x2, y2 = card["bbox_crop_xyxy"]
-                    cv2.rectangle(image, (x1, y1), (x2 - 1, y2 - 1), (40, 120, 230), 3)
-                    cv2.putText(
-                        image,
-                        str(card["card_no"]),
-                        (x1 + 4, y1 + 25),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.9,
-                        (30, 60, 180),
-                        2,
-                    )
-                if width > 1200:
-                    image = cv2.resize(
-                        image, (1200, max(1, round(height * 1200 / width))), interpolation=cv2.INTER_AREA
-                    )
-                target = preview / f"{number}.webp"
-                write_webp(target, image, 78)
-                preview_path = relative(target)
             pages.append(
                 (number, width, height, dpi, page.rotation, Jsonb(kernels.get(number)), preview_path)
             )
-    protocol, excel, archive = (output / n for n in ("protocol_pages.pdf", "report.xlsx", "result.zip"))
+    protocol = output / (title + ".pdf")
+    excel = output / "report.xlsx"
     shutil.copyfile(run / "protocol/protocol_pages.pdf", protocol)
     shutil.copyfile(run / "report.xlsx", excel)
-    partial = archive.with_suffix(".part")
-    with ZipFile(partial, "w", compression=ZIP_DEFLATED) as zipped:
-        for file in sorted((run / "ready").glob("*.png")):
-            zipped.write(file, "cards/" + file.name)
-        for file in (protocol, excel):
-            zipped.write(file, file.name)
-    partial.replace(archive)
     artifacts = [
         (kind, relative(path), mime, digest(path))
         for kind, path, mime in (
-            ("zip", archive, "application/zip"),
             ("protocol", protocol, "application/pdf"),
             ("report", excel, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         )
@@ -214,7 +166,7 @@ def save_result(db, job, cards, rows, pages, artifacts, matches, warnings):
                     Jsonb(c["bbox_crop_xyxy"]),
                     Jsonb(c["bbox_detected_xywh"]),
                     Jsonb(c["warnings"]),
-                    c["crop_path"],
+                    None,
                 )
                 for c in cards
             ],
@@ -269,18 +221,18 @@ def process_job(job_id, revision):
             )
 
         try:
+            if job["published_revision"]:
+                finish_pending_correction(db, job)
+                return
             progress(5, "Подготовка модели EasyOCR")
             ocr = reader()
             source = job_file(job_id, job["source_relative_path"])
             with TemporaryDirectory(prefix=".work-", dir=job_dir(job_id)) as tmp:
                 scratch = Path(tmp)
-                if job["published_revision"]:
-                    result = revised_pass(db, job, source, scratch, ocr, progress)
-                else:
-                    result = first_pass(job, source, scratch, ocr, progress)
-                run, cards, rows, diagnostics, warnings = result
-                progress(88, "Подготовка архива")
-                pages, artifacts = publish_files(job, source, run, cards, diagnostics)
+                result = first_pass(job, source, scratch, ocr, progress)
+                run, cards, rows, diagnostics, warnings, title = result
+                progress(88, "Подготовка данных для проверки")
+                pages, artifacts = publish_files(job, source, run, cards, diagnostics, title)
                 save_result(
                     db, job, cards, rows, pages, artifacts, read_json(run / "matches.json"), warnings
                 )

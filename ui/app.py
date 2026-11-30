@@ -32,15 +32,17 @@ def display_time(text):
 
 
 if "auth" not in st.session_state:
-    st.title("Обработка удостоверений")
-    with st.form("login"):
-        username = st.text_input("Логин")
-        password = st.text_input("Пароль", type="password")
-        if st.form_submit_button("Войти", type="primary"):
-            auth = (username, password)
-            user = call("GET", "/api/me", auth=auth)
-            st.session_state.update(auth=auth, user=user)
-            st.rerun()
+    _, login, _ = st.columns([3, 2, 3])
+    with login:
+        st.title("Обработка удостоверений")
+        with st.form("login"):
+            username = st.text_input("Логин")
+            password = st.text_input("Пароль", type="password")
+            if st.form_submit_button("Войти", type="primary"):
+                auth = (username, password)
+                user = call("GET", "/api/me", auth=auth)
+                st.session_state.update(auth=auth, user=user)
+                st.rerun()
     st.stop()
 
 user = st.session_state["user"]
@@ -70,6 +72,7 @@ if section == "Загрузить PDF":
             max_value=date(2199, 12, 31),
             format="DD.MM.YYYY",
         )
+        document_type = st.text_input("Тип документа (обязательно)", max_chars=50)
         qual = b.text_input("Квалификация", max_chars=200)
         column = st.number_input(
             "Столбец ФИО, если нужно указать вручную",
@@ -79,13 +82,15 @@ if section == "Загрузить PDF":
             help="Первый столбец имеет индекс 0.",
         )
         if st.form_submit_button("Начать обработку", type="primary"):
-            if not file or last < first:
+            if not document_type.strip():
+                st.error("Заполните тип документа.")
+            elif not file or last < first:
                 st.error("Выберите PDF и проверьте диапазон страниц протокола.")
             else:
                 data = dict(
                     protocol_start=first,
                     protocol_end=last,
-                    qualification=qual,
+                    qualification=qual, document_type=document_type.strip(),
                 )
                 if until:
                     data["expiry_date"] = until.isoformat()
@@ -150,8 +155,10 @@ if job["warnings"]:
         for warning in job["warnings"]:
             st.write(warning)
 download_key = f"archive_{key}_{rev}"
-if st.button("Получить архив", type="primary"):
-    archive = call("POST", base + "/downloads", binary=True)
+confirmed = st.checkbox("Данные и координаты проверены", key=f"confirm_{key}_{rev}")
+if st.button("Получить архив", type="primary", disabled=not confirmed):
+    with st.spinner("Нарезка удостоверений и подготовка ZIP"):
+        archive = call("POST", base + "/downloads", binary=True, json={"revision": rev})
     st.download_button(
         "Сохранить ZIP",
         archive,
@@ -180,29 +187,36 @@ with protocol_tab:
         hide_index=True,
     )
 with review_tab:
-    if cards:
-        by_id = {c["card_no"]: c for c in cards}
-        card_key = f"card_{key}"
-        pending = st.session_state.pop(f"next_{key}", None)
-        if pending in by_id:
+    by_id = {c["card_no"]: c for c in cards}
+    pages = {page["page_number"]: page for page in result["pages"]}
+    page_key = f"preview_{key}"
+    pending = st.session_state.pop(f"next_{key}", None)
+    if pending in by_id:
+        st.session_state[page_key] = by_id[pending]["page_number"]
+    if page_key not in st.session_state and cards:
+        st.session_state[page_key] = cards[0]["page_number"]
+    p = st.radio("Страница для превью", list(pages), horizontal=True, key=page_key)
+    on_page = [n for n, c in by_id.items() if c["page_number"] == p]
+    meta = pages[p]
+    preview = call("GET", base + f"/pages/{p}/preview", binary=True)
+    if on_page:
+        card_key = f"edit_card_{key}_{p}"
+        if pending in on_page:
             st.session_state[card_key] = pending
-        number = st.selectbox(
-            "Карточка",
-            list(by_id),
-            format_func=lambda n: f"{n} · {by_id[n]['fio'] or 'ФИО не найдено'}",
-            key=card_key,
-        )
+        number = st.selectbox("Карточка для редактирования", on_page,
+                              format_func=lambda n: f"№ {n} · {by_id[n]['fio'] or 'ФИО не найдено'}",
+                              key=card_key)
+    else:
+        number = None
+    st.image(with_rulers(preview, meta["width"], meta["height"], [by_id[n] for n in on_page], number),
+             caption=f"Страница {p} · X вправо, Y вниз")
+    if number is not None:
         next_number = next((n for n in by_id if n > number), number)
         card = by_id[number]
-        p = card["page_number"]
-        preview = call("GET", base + f"/pages/{p}/preview", binary=True)
-        st.image(
-            with_rulers(preview, card["width"], card["height"]),
-            caption=f"Страница {p} · X вправо, Y вниз · {card['width']} × {card['height']} пикселей",
-        )
         st.write(f"Имя файла: {card['output_file']}")
         if user["role"] == "reviewer":
             with st.form(f"edit_{key}_{rev}_{number}"):
+                st.subheader(f"Редактирование карточки № {number} · страница {p}")
                 fio = st.text_input("ФИО", value=card["fio"] or "")
                 allowed = {r["row_no"]: r for r in rows if r["kind"] in ("data", "manual", "review")}
                 options = [None, *allowed]
@@ -236,7 +250,7 @@ with review_tab:
                 st.session_state[f"next_{key}"] = next_number
                 st.rerun()
     else:
-        st.info("Карточки не найдены. Проверьте диапазон страниц протокола и качество скана.")
+        st.info("На этой странице нет карточек.")
 with dataset_tab:
     verified = sum(c["annotation_status"] == "verified" for c in cards)
     st.write(f"Подтверждено рамок: {verified}")

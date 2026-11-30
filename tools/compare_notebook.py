@@ -24,7 +24,7 @@ def main():
         )
         matches = json.loads((Path(result["run_dir"]) / "matches.json").read_text(encoding="utf-8"))
         expected = [
-            (c["page"], c["bbox_crop_xyxy"], m["fio"], m["output_file"])
+            (c["page"], c["bbox_crop_xyxy"], m["fio"], Path(m["output_file"]).stem + "_Удостоверение.pdf")
             for c, m in zip(result["cards"], matches)
         ]
     published = json.loads(args.results.read_text(encoding="utf-8"))

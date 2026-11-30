@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import Any
 import json
 import re
-import shutil
 import uuid
 
 import cv2
 import numpy as np
 import pandas as pd
+from .names import card_name, safe_name
+
 import pymupdf
 from scipy.optimize import linear_sum_assignment
 
@@ -66,18 +67,6 @@ def parse_manual_date(value: str | date | datetime | None) -> datetime | None:
             except ValueError:
                 pass
     raise ValueError("Дата окончания: используйте 'ДД.ММ.ГГГГ' или 'ГГГГ-ММ-ДД'")
-
-
-def safe_name(value: str, max_length: int = 85) -> str:
-    text = re.sub(r'[\\/*?:"<>|;\n\r\t]', " ", str(value))
-    return re.sub(r"\s+", " ", text).strip(" .")[:max_length].rstrip(" .")
-
-
-def trim_stem_bytes(stem: str, max_bytes: int = 220) -> str:
-    """Ограничивает длину будущего имени с учётом UTF-8 и суффиксов."""
-    while len(stem.encode("utf-8")) > max_bytes:
-        stem = stem[:-1]
-    return stem.rstrip(" ._-") or "card"
 
 
 def get_card_pages(total_pages: int, protocol_pages: list[int]) -> list[int]:
@@ -240,7 +229,7 @@ class IDCardExtractor:
                         "page": page_num, "image_file": f"dataset/images/{image_id}.png",
                         "bbox_detected_xywh": [int(z) for z in (x, y, w, h)],
                         "bbox_crop_xyxy": [int(z) for z in (x1, y1, x2, y2)],
-                        "image_width": width, "image_height": height,
+                        "image_width": width, "image_height": height, "dpi": self.dpi,
                         "warnings": warnings, "verified": False,
                         "annotation_status": "auto_proposal",
                     }
@@ -491,16 +480,16 @@ class ResultAssembler:
         return hits / len(fio_parts) if fio_parts else 0.0, hits
 
     def assemble(self, cards, protocol_df, run_dir, expiry_date=None, qualification="",
-                 replace_ready=True, confirmed_rows=None) -> pd.DataFrame:
+                 replace_ready=True, confirmed_rows=None, document_type="", export_cards=True) -> pd.DataFrame:
         if "ФИО" not in protocol_df.columns:
             raise ValueError("В protocol_df требуется колонка 'ФИО'")
         run_dir = Path(run_dir)
         output_dir = run_dir / "ready"
         output_dir.mkdir(parents=True, exist_ok=True)
         if replace_ready:
-            # Только производные PNG в выделенной папке; исходные crops не меняем.
-            for old_png in output_dir.glob("*.png"):
-                old_png.unlink()
+            for pattern in ("*.pdf", "*.png"):
+                for old_card in output_dir.glob(pattern):
+                    old_card.unlink()
         manual_date = parse_manual_date(expiry_date)
         records = []
         for _, row in protocol_df.iterrows():
@@ -546,6 +535,7 @@ class ResultAssembler:
             assignments = {int(i): int(j) for i, j in zip(rows, cols) if j < m and eligible[i, j]}
         assignments.update(confirmed)
         summary = []
+        used = {p.name.casefold() for p in output_dir.glob("*.pdf")}
         match_metadata = []
         for i, card in enumerate(cards):
             assigned = assignments.get(i)
@@ -557,22 +547,16 @@ class ResultAssembler:
                             (alt_score is not None and alt_score >= score - 0.05) or
                             (match is not None and match["review"] == "Да") or
                             bool(card["warnings"]))
-            if match:
-                name_parts = [safe_name(match["fio"], 65)]
-                if qualification:
-                    name_parts.append(safe_name(qualification, 55))
-                if manual_date:
-                    name_parts.append("до_" + manual_date.strftime("%d.%m.%Y"))
-                stem = "_".join(filter(None, name_parts)) or Path(card["filename"]).stem
-            else:
-                stem = Path(card["filename"]).stem + "_без_ФИО"
-            stem = trim_stem_bytes(stem)
-            target = output_dir / f"{stem}.png"
-            suffix = 2
-            while target.exists():
-                target = output_dir / f"{stem}_{suffix}.png"
-                suffix += 1
-            shutil.copy2(card["file_path"], target)
+            target = output_dir / card_name(card["filename"], match["fio"] if match else None,
+                                            qualification, manual_date, document_type, used)
+            if export_cards:
+                crop = pymupdf.Pixmap(str(card["file_path"]))
+                points_per_pixel = 72 / card.get("dpi", 150)
+                with pymupdf.open() as pdf:
+                    page = pdf.new_page(width=crop.width * points_per_pixel,
+                                        height=crop.height * points_per_pixel)
+                    page.insert_image(page.rect, pixmap=crop)
+                    pdf.save(target, deflate=True)
             summary.append({
                 "Было": card["filename"], "Стало": target.name,
                 "ФИО из протокола": match["fio"] if match else None,
@@ -646,7 +630,7 @@ def save_verified_annotations(run_dir: str | Path, page_number: int,
 def run_pipeline(pdf_path: str | Path, protocol_start: int, protocol_end: int | None = None,
                  expiry_date: str | date | datetime | None = None, qualification: str = "",
                  output_root: str | Path = "results", auto_kernel: bool = True,
-                 reader=None, fio_column=None, normalizer=None, progress=None) -> dict:
+                 reader=None, fio_column=None, normalizer=None, progress=None, document_type="", export_cards=True) -> dict:
     """Единая точка входа для ноутбука, Flask, Streamlit или CLI.
 
     expiry_date вводится ТОЛЬКО пользователем. OCR даты не выполняется.
@@ -680,7 +664,8 @@ def run_pipeline(pdf_path: str | Path, protocol_start: int, protocol_end: int | 
         progress(65, "Распознавание и сопоставление ФИО")
     assembler = ResultAssembler(reader=reader, normalizer=normalizer)
     report = assembler.assemble(cards, protocol_df, run_dir,
-                                expiry_date=manual_dt, qualification=qualification)
+                                expiry_date=manual_dt, qualification=qualification,
+                                document_type=document_type, export_cards=export_cards)
     warnings = list(parser.warnings)
     if len(cards) != len(protocol_df):
         warnings.append(f"Количество карточек ({len(cards)}) не равно числу распознанных ФИО ({len(protocol_df)}). "

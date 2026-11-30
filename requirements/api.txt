@@ -4,3 +4,5 @@ psycopg[binary]==3.2.9
 redis==5.2.1
 rq==2.3.3
 PyMuPDF==1.26.5
+openpyxl==3.1.5
+Pillow==11.3.0

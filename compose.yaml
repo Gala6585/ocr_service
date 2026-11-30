@@ -102,7 +102,7 @@ services:
     environment:
       API_URL: http://flask:5000
       DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Europe/Moscow}
-    ports: ["127.0.0.1:${UI_PORT:-8501}:8501"]
+    ports: ["${UI_BIND_HOST:-127.0.0.1}:${UI_PORT:-8501}:8501"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
       interval: 10s

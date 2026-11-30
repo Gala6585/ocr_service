@@ -9,6 +9,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
 from .common import database, digest, job_dir, relative
+from .names import safe_name
 from .files import files
 from .http import JSONProvider, owned_job
 from .maintenance import notify_worker
@@ -85,6 +86,9 @@ def add_job():
     qual = request.form.get("qualification", "").strip()
     if len(qual) > 200 or (column is not None and not 0 <= column <= 100):
         abort(400, "Проверьте квалификацию и номер столбца ФИО")
+    document_type = request.form.get("document_type", "").strip()
+    if not document_type or len(document_type) > 50 or not safe_name(document_type):
+        abort(400, "Введите тип документа до 50 символов, пригодный для имени файла")
     key = uuid4()
     folder = job_dir(key)
     source = folder / "input" / "source.pdf"
@@ -108,8 +112,8 @@ def add_job():
         with database() as db:
             db.execute(
                 """INSERT INTO jobs(id,owner_id,status,protocol_start,protocol_end,
-                       fio_column,expiry_date,qualification) VALUES (%s,%s,'QUEUED',%s,%s,%s,%s,%s)""",
-                (key, g.user["id"], start, end, column, expiry_date, qual),
+                       fio_column,expiry_date,qualification,document_type) VALUES (%s,%s,'QUEUED',%s,%s,%s,%s,%s,%s)""",
+                (key, g.user["id"], start, end, column, expiry_date, qual, document_type),
             )
             db.execute(
                 "INSERT INTO documents VALUES (%s,%s,%s,%s,%s)",
@@ -150,6 +154,7 @@ def get_job(job_id):
             "published_revision",
             "expiry_date",
             "qualification",
+            "document_type",
             "page_count",
             "created_at",
             "completed_at",
@@ -181,7 +186,7 @@ def results(job_id):
         ).fetchall()
         pages = db.execute(
             "SELECT page_number,width,height,dpi,rotation FROM pages WHERE job_id=%s "
-            "AND preview_relative_path IS NOT NULL ORDER BY page_number",
+            "ORDER BY page_number",
             (job_id,),
         ).fetchall()
     return {"revision": job["revision"], "cards": cards, "pages": pages, "protocol_rows": rows}

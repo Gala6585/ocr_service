@@ -46,7 +46,11 @@ def check_zip(blob, expected_files, corrected_fio=None):
         assert sorted(n for n in z.namelist() if n.startswith("cards/")) == sorted(
             "cards/" + n for n in expected_files
         )
-        assert z.read("protocol_pages.pdf").startswith(b"%PDF")
+        for name in expected_files:
+            assert name.endswith(".pdf")
+            assert z.read("cards/" + name).startswith(b"%PDF-")
+        protocol, = [n for n in z.namelist() if n.startswith("Протокол") and n.endswith(".pdf")]
+        assert z.read(protocol).startswith(b"%PDF-")
         with ZipFile(BytesIO(z.read("report.xlsx"))) as report:
             sheet = ET.fromstring(report.read("xl/worksheets/sheet1.xml"))
             if corrected_fio:
@@ -68,6 +72,7 @@ def main():
         "protocol_end": 1,
         "expiry_date": "2030-12-31",
         "qualification": "Учебная",
+        "document_type": "Удостоверение",
     }
     assert (
         session.post(
@@ -78,6 +83,12 @@ def main():
     if args.existing_job:
         key = args.existing_job
     else:
+        with args.pdf.open("rb") as source:
+            missing_type = session.post(
+                api + "/api/jobs", data={**data, "document_type": " "},
+                files={"pdf": (args.pdf.name, source)}, timeout=20,
+            )
+        assert missing_type.status_code == 400
         with args.pdf.open("rb") as source:
             response = session.post(
                 api + "/api/jobs", data=data, files={"pdf": (args.pdf.name, source)}, timeout=20
@@ -91,6 +102,7 @@ def main():
     response.raise_for_status()
     result = response.json()
     assert len(result["cards"]) == 2, result["cards"]
+    assert all(c["output_file"].endswith("_Удостоверение.pdf") for c in result["cards"])
     assert len({c["row_no"] for c in result["cards"] if c["fio"]}) == 2, result["cards"]
     check_dir = ROOT / ".checks"
     check_dir.mkdir(exist_ok=True)
@@ -119,11 +131,12 @@ def main():
     bad = session.patch(route + "/corrections", json={**change, "bbox": [-1, 0, 1, 1]}, timeout=10)
     assert bad.status_code == 400
     response = session.patch(route + "/corrections", json=change, timeout=15)
-    assert response.status_code == 202, response.text
-    wait(session, route, 2)
+    assert response.status_code == 200, response.text
+    assert session.get(route, timeout=10).json()["status"] == "COMPLETED"
     revised = session.get(route + "/results", timeout=10).json()["cards"]
     assert revised[0]["bbox"] == box and revised[0]["fio"] == corrected
-    new = session.post(route + "/downloads", timeout=20)
+    assert session.post(route + "/downloads", json={"revision": 1}, timeout=20).status_code == 409
+    new = session.post(route + "/downloads", json={"revision": 2}, timeout=20)
     new.raise_for_status()
     check_zip(new.content, [c["output_file"] for c in revised], corrected)
     assert session.patch(route + "/corrections", json=change, timeout=10).status_code == 409
@@ -148,7 +161,7 @@ def main():
     issued = datetime.fromisoformat(status["last_download_requested_at"])
     expires = datetime.fromisoformat(status["expires_at"])
     assert (expires - issued).total_seconds() == int(config["DOWNLOAD_TTL_SECONDS"])
-    print("OK: OCR, ZIP/PDF/PNG/XLSX, corrections, verified dataset and access checks", flush=True)
+    print("OK: OCR, ZIP/PDF/XLSX, corrections, verified dataset and access checks", flush=True)
 
 
 if __name__ == "__main__":
